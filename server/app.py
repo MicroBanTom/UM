@@ -1,17 +1,23 @@
 import os
+import time
 from typing import Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 
 MAX_MESSAGE_CHARS = int(os.getenv("UM_MAX_MESSAGE_CHARS", "20000"))
 MAX_HISTORY_MESSAGES = int(os.getenv("UM_MAX_HISTORY_MESSAGES", "50"))
 AI_TIMEOUT_SECONDS = float(os.getenv("UM_AI_TIMEOUT_SECONDS", "60"))
+RATE_LIMIT_REQUESTS = int(os.getenv("UM_RATE_LIMIT_REQUESTS", "30"))
+RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("UM_RATE_LIMIT_WINDOW_SECONDS", "60"))
 
 app = FastAPI(title="UM Universal Mind Backend", version="1.0.0")
+app.state.ai_verified = False
+request_times: dict[str, list[float]] = {}
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -19,6 +25,27 @@ app.add_middleware(
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def apply_chat_rate_limit(request: Request, call_next):
+    if request.method == "POST" and request.url.path == "/api/chat":
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        recent = [
+            timestamp
+            for timestamp in request_times.get(client_ip, [])
+            if now - timestamp < RATE_LIMIT_WINDOW_SECONDS
+        ]
+        if len(recent) >= RATE_LIMIT_REQUESTS:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Request rate limit exceeded. Please try again later."},
+            )
+        recent.append(now)
+        request_times[client_ip] = recent
+
+    return await call_next(request)
 
 
 class HistoryMessage(BaseModel):
@@ -45,16 +72,19 @@ async def health():
     configured = provider_configured(provider)
     return {
         "status": "ok",
-        "ai_ready": configured,
+        "ai_configured": configured,
+        "ai_ready": bool(app.state.ai_verified),
         "provider": provider,
-        "model": os.getenv("ANTHROPIC_MODEL") or os.getenv("OPENAI_MODEL") or "",
+        "model": configured_model(provider),
     }
 
 
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
     provider = os.getenv("UM_AI_PROVIDER", "none").strip().lower()
-    if provider == "anthropic":
+    if provider == "gemini":
+        response, model = await call_gemini(request)
+    elif provider == "anthropic":
         response, model = await call_anthropic(request)
     elif provider == "openai_compatible":
         response, model = await call_openai_compatible(request)
@@ -67,6 +97,7 @@ async def chat(request: ChatRequest):
     if not response:
         raise HTTPException(status_code=502, detail="AI provider returned an empty response")
 
+    app.state.ai_verified = True
     return ChatResponse(
         conversation_id=request.conversation_id,
         response=response,
@@ -76,6 +107,8 @@ async def chat(request: ChatRequest):
 
 
 def provider_configured(provider: str) -> bool:
+    if provider == "gemini":
+        return bool(os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL"))
     if provider == "anthropic":
         return bool(os.getenv("ANTHROPIC_API_KEY") and os.getenv("ANTHROPIC_MODEL"))
     if provider == "openai_compatible":
@@ -87,10 +120,86 @@ def provider_configured(provider: str) -> bool:
     return False
 
 
+def configured_model(provider: str) -> str:
+    if provider == "gemini":
+        return os.getenv("GEMINI_MODEL", "")
+    if provider == "anthropic":
+        return os.getenv("ANTHROPIC_MODEL", "")
+    if provider == "openai_compatible":
+        return os.getenv("OPENAI_MODEL", "")
+    return ""
+
+
 def build_messages(request: ChatRequest) -> list[dict[str, str]]:
     messages = [{"role": item.role, "content": item.content} for item in request.history]
     messages.append({"role": "user", "content": request.message})
     return messages
+
+
+async def call_gemini(request: ChatRequest) -> tuple[str, str]:
+    api_key = os.getenv("GEMINI_API_KEY")
+    model = os.getenv("GEMINI_MODEL")
+    if not api_key or not model:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini provider requires GEMINI_API_KEY and GEMINI_MODEL in the server environment.",
+        )
+
+    contents = []
+    for item in build_messages(request):
+        contents.append(
+            {
+                "role": "model" if item["role"] == "assistant" else "user",
+                "parts": [{"text": item["content"]}],
+            }
+        )
+
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": os.getenv(
+                "UM_SYSTEM_INSTRUCTION",
+                "You are UM (Universal Mind), a helpful AI assistant. Answer clearly and accurately.",
+            )}]
+        },
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "4096")),
+        },
+    }
+    base_url = os.getenv(
+        "GEMINI_BASE_URL",
+        "https://generativelanguage.googleapis.com/v1beta",
+    ).rstrip("/")
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=AI_TIMEOUT_SECONDS) as client:
+            result = await client.post(
+                f"{base_url}/models/{model}:generateContent",
+                headers=headers,
+                json=payload,
+            )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="AI provider timed out") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Could not reach AI provider") from exc
+
+    if result.status_code >= 400:
+        raise_provider_error(result.status_code, result.text)
+
+    try:
+        data = result.json()
+        text = "".join(
+            part.get("text", "")
+            for part in data["candidates"][0]["content"]["parts"]
+            if isinstance(part.get("text"), str)
+        ).strip()
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="AI provider returned an invalid response") from exc
+    return text, model
 
 
 async def call_anthropic(request: ChatRequest) -> tuple[str, str]:

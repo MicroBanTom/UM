@@ -10,3 +10,7 @@ artifact after the run completes.
 Android is built with an empty server URL by default. Configure it with:
 `./gradlew assembleDebug -PUM_API_BASE_URL=https://your-server.example`.
 The app accepts only HTTPS base URLs.
+
+The FastAPI backend is in `server/`. Deployment instructions and the
+configurable Gemini/Anthropic/OpenAI-compatible providers are documented in
+`server/README.md`. Provider API credentials are server-side secrets only.

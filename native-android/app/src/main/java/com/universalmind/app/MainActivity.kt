@@ -239,7 +239,7 @@ private fun ChatScreen(database: ChatDatabase, darkTheme: Boolean, onToggleTheme
                                 dao.addMessage(
                                     ChatMessage(
                                         chatId = chatId,
-                                        role = "assistant",
+                                        role = if (result.text != null) "assistant" else "error",
                                         content = result.text
                                             ?: result.error
                                             ?: "Сервер UM вернул неизвестный ответ.",
@@ -326,8 +326,16 @@ private fun MessageBubble(message: ChatMessage) {
         ) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Text(
-                    if (isUser) "Вы" else "UM",
-                    color = if (isUser) Violet else MaterialTheme.colorScheme.onSurfaceVariant,
+                    when (message.role) {
+                        "user" -> "Вы"
+                        "error" -> "Ошибка"
+                        else -> "UM"
+                    },
+                    color = when (message.role) {
+                        "user" -> Violet
+                        "error" -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     style = MaterialTheme.typography.labelMedium,
                 )
                 Spacer(Modifier.height(4.dp))
