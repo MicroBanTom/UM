@@ -24,10 +24,14 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+
+        val umApiBaseUrl = providers.gradleProperty("UM_API_BASE_URL").orElse("").get()
+        buildConfigField("String", "UM_API_BASE_URL", "\"${umApiBaseUrl.replace("\"", "\\\"")}\"")
     }
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -48,6 +52,7 @@ dependencies {
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

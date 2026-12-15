@@ -223,18 +223,26 @@ private fun ChatScreen(database: ChatDatabase, darkTheme: Boolean, onToggleTheme
                         if (chatId != null && message.isNotEmpty()) {
                             draft = ""
                             scope.launch {
-                                dao.addMessage(ChatMessage(chatId = chatId, role = "user", content = message))
+                                val userMessage = ChatMessage(chatId = chatId, role = "user", content = message)
+                                dao.addMessage(userMessage)
                                 val currentChat = chats.firstOrNull { it.id == chatId }
                                 if (currentChat?.title == "Новый чат") {
                                     dao.renameChat(chatId, message.take(36), System.currentTimeMillis())
                                 } else {
                                     dao.touchChat(chatId, System.currentTimeMillis())
                                 }
+                                val result = UmApiClient.send(
+                                    conversationId = chatId.toString(),
+                                    message = message,
+                                    history = messages,
+                                )
                                 dao.addMessage(
                                     ChatMessage(
                                         chatId = chatId,
                                         role = "assistant",
-                                        content = "ИИ-сервер пока не подключён. История чата сохраняется на этом устройстве.",
+                                        content = result.text
+                                            ?: result.error
+                                            ?: "Сервер UM вернул неизвестный ответ.",
                                     ),
                                 )
                             }
@@ -259,7 +267,7 @@ private fun ChatScreen(database: ChatDatabase, darkTheme: Boolean, onToggleTheme
                             Spacer(Modifier.height(8.dp))
                             Text("Напишите сообщение, чтобы начать диалог", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.height(12.dp))
-                            Text("ИИ-сервер не настроен", color = Violet, style = MaterialTheme.typography.labelMedium)
+                            Text("Получи ответы от серверной модели UM", color = Violet, style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 } else {
